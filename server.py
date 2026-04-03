@@ -1,4 +1,14 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.10"
+# dependencies = [
+#   "mcp[cli]==1.7.1",
+#   "pdf2image",
+#   "Pillow",
+#   "PyMuPDF",
+#   "kontrasto",
+# ]
+# ///
 """
 PDF Spread Viewer MCP Server
 Converts PDF double-page spreads into single images with borders
@@ -7,21 +17,37 @@ Converts PDF double-page spreads into single images with borders
 import sys
 import json
 import base64
+import logging
+import logging.handlers
 import math
 from io import BytesIO
 from pathlib import Path
 
-try:
-    from pdf2image import convert_from_path
-    from PIL import Image
-    import fitz
-    from kontrasto import wcag_2
-    from kontrasto.contrast import get_dominant_color
-    from kontrasto.convert import to_hex
-except ImportError as e:
-    print(f"Error: Required packages not installed: {e}", file=sys.stderr)
-    print("Install with: pip install pdf2image Pillow PyMuPDF kontrasto", file=sys.stderr)
-    sys.exit(1)
+from mcp.server.fastmcp import FastMCP
+from mcp.types import TextContent, ImageContent
+from pdf2image import convert_from_path
+from PIL import Image
+import fitz
+from kontrasto import wcag_2
+from kontrasto.contrast import get_dominant_color
+from kontrasto.convert import to_hex
+
+# Logging: file + stderr, never stdout
+LOG_DIR = Path("/tmp/agor-mcp-logs")
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+LOG_FILE = LOG_DIR / "pdf-spread-viewer.log"
+
+file_handler = logging.handlers.RotatingFileHandler(LOG_FILE, maxBytes=2 * 1024 * 1024, backupCount=3)
+file_handler.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s - %(name)s - %(message)s"))
+
+stderr_handler = logging.StreamHandler(sys.stderr)
+stderr_handler.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s - %(message)s"))
+
+logging.basicConfig(level=logging.INFO, handlers=[file_handler, stderr_handler])
+logger = logging.getLogger(__name__)
+logger.info("PDF Spread Viewer MCP server starting")
+
+mcp = FastMCP("pdf-spread-viewer")
 
 
 def _color_int_to_rgb(color_value) -> tuple[int, int, int]:
@@ -61,23 +87,12 @@ def _color_int_to_rgb(color_value) -> tuple[int, int, int]:
 
 
 def analyze_page_contrast(pdf_path: str, left_page: int, right_page: int, quality: int = 50):
-    """
-    Analyze contrast for individual text regions extracted directly from the PDF.
-
-    Args:
-        pdf_path: Path to PDF file
-        left_page, right_page: Page numbers (1-based)
-        quality: Image quality for rendering (50 = ~100 DPI, 100 = ~200 DPI)
-
-    Returns:
-        dict: Analysis results with per-region dominant background color and contrast ratios
-    """
+    """Analyze contrast for individual text regions extracted directly from the PDF."""
     if left_page > right_page:
         raise ValueError("left_page cannot be greater than right_page")
 
     base_dpi = 200
-    dpi = int(base_dpi * (quality / 100))
-    dpi = max(dpi, 72)
+    dpi = max(int(base_dpi * (quality / 100)), 72)
     scale = dpi / 72.0
 
     results = {"pages": []}
@@ -193,62 +208,37 @@ def analyze_page_contrast(pdf_path: str, left_page: int, right_page: int, qualit
 
 
 def create_spread_image(pdf_path: str, left_page: int, right_page: int, border_width: int = 2, quality: int = 50) -> bytes:
-    """
-    Convert two PDF pages into a single side-by-side image with a black border.
-    
-    Args:
-        pdf_path: Path to the PDF file
-        left_page: Left page number (1-based)
-        right_page: Right page number (1-based)
-        border_width: Width of the black border/separator in pixels
-        quality: Image quality/size (50 = half size, 100 = full size, default: 50)
-    
-    Returns:
-        PNG image data as bytes
-    """
-    # Calculate DPI based on quality parameter (50 = half size, 100 = full size)
+    """Convert two PDF pages into a single side-by-side image with a black border."""
     base_dpi = 200
-    dpi = int(base_dpi * (quality / 100))
-    
-    # Ensure minimum DPI for pdf2image compatibility
-    dpi = max(dpi, 50)
-    
-    # Convert PDF pages to images
+    dpi = max(int(base_dpi * (quality / 100)), 50)
+
     pages = convert_from_path(
         pdf_path,
         first_page=left_page,
         last_page=right_page,
         dpi=dpi
     )
-    
+
     if len(pages) < 2:
         raise ValueError(f"Could not extract both pages {left_page} and {right_page}")
-    
+
     left_img = pages[0]
     right_img = pages[1]
-    
-    # Calculate dimensions for combined image with border
+
     left_width, left_height = left_img.size
     right_width, right_height = right_img.size
-    
+
     max_height = max(left_height, right_height)
     total_width = left_width + border_width + right_width
-    
-    # Add outer border (2px on each side)
+
     outer_border = border_width
     canvas_width = total_width + (outer_border * 2)
     canvas_height = max_height + (outer_border * 2)
-    
-    # Create canvas with black background
+
     combined = Image.new('RGB', (canvas_width, canvas_height), color='black')
-    
-    # Paste left page
     combined.paste(left_img, (outer_border, outer_border))
-    
-    # Paste right page (after left page + center border)
     combined.paste(right_img, (outer_border + left_width + border_width, outer_border))
-    
-    # Convert to PNG bytes
+
     output = BytesIO()
     combined.save(output, format='PNG')
     return output.getvalue()
@@ -265,438 +255,149 @@ def _process_spread_params(params: dict):
     if not pdf_path or left_page is None or right_page is None:
         raise ValueError("Missing required parameters: pdf_path, left_page, right_page")
 
-    # Validate PDF exists
     pdf_file = Path(pdf_path).expanduser()
     if not pdf_file.exists():
         raise FileNotFoundError(f"PDF file not found: {pdf_path}")
 
-    # Create spread image
     image_data = create_spread_image(str(pdf_file), left_page, right_page, border_width, quality)
 
     return image_data, left_page, right_page
 
 
-def handle_view_spread(params: dict) -> dict:
-    """Handle view_spread tool call - displays spread in IDE"""
-    try:
-        image_data, left_page, right_page = _process_spread_params(params)
-
-        # Encode as base64 for MCP response
-        image_base64 = base64.b64encode(image_data).decode('utf-8')
-
-        return {
-            "content": [
-                {
-                    "type": "image",
-                    "data": image_base64,
-                    "mimeType": "image/png"
-                },
-                {
-                    "type": "text",
-                    "text": f"Double-page spread: pages {left_page}-{right_page}"
-                }
-            ]
-        }
-    except Exception as e:
-        return {"error": str(e)}
+@mcp.tool()
+def view_spread(pdf_path: str, left_page: int, right_page: int, border_width: int = 2, quality: int = 50) -> list:
+    """View two consecutive PDF pages as a single side-by-side image with black borders"""
+    image_data, left_page, right_page = _process_spread_params({
+        "pdf_path": pdf_path, "left_page": left_page, "right_page": right_page,
+        "border_width": border_width, "quality": quality
+    })
+    image_base64 = base64.b64encode(image_data).decode('utf-8')
+    return [
+        ImageContent(type="image", data=image_base64, mimeType="image/png"),
+        TextContent(type="text", text=f"Double-page spread: pages {left_page}-{right_page}")
+    ]
 
 
-def handle_save_spread(params: dict) -> dict:
-    """Handle save_spread tool call - saves spread to specified path"""
-    output_path = params.get("output_path")
-
-    if not output_path:
-        return {"error": "Missing required parameter: output_path"}
-
-    try:
-        image_data, left_page, right_page = _process_spread_params(params)
-
-        # Save to specified path
-        output_file = Path(output_path).expanduser()
-        output_file.parent.mkdir(parents=True, exist_ok=True)
-        output_file.write_bytes(image_data)
-
-        return {
-            "content": [
-                {
-                    "type": "text",
-                    "text": f"Saved spread (pages {left_page}-{right_page}) to: {output_file}"
-                }
-            ]
-        }
-    except Exception as e:
-        return {"error": str(e)}
+@mcp.tool()
+def save_spread(pdf_path: str, left_page: int, right_page: int, output_path: str, border_width: int = 2, quality: int = 50) -> str:
+    """Save two consecutive PDF pages as a single side-by-side image with black borders to a file"""
+    image_data, left_page, right_page = _process_spread_params({
+        "pdf_path": pdf_path, "left_page": left_page, "right_page": right_page,
+        "border_width": border_width, "quality": quality
+    })
+    output_file = Path(output_path).expanduser()
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    output_file.write_bytes(image_data)
+    return f"Saved spread (pages {left_page}-{right_page}) to: {output_file}"
 
 
-def handle_analyze_contrast(params: dict) -> dict:
-    """Handle analyze_contrast tool call - analyzes per-text-region contrast with kontrasto"""
-    pdf_path = params.get("pdf_path")
-    left_page = params.get("left_page")
-    right_page = params.get("right_page")
-    quality = params.get("quality", 50)
+@mcp.tool()
+def analyze_contrast(pdf_path: str, left_page: int, right_page: int, quality: int = 50) -> str:
+    """Analyze overall page contrast using dominant color extraction and WCAG standards"""
+    pdf_file = Path(pdf_path).expanduser()
+    if not pdf_file.exists():
+        raise FileNotFoundError(f"PDF file not found: {pdf_path}")
 
-    if not pdf_path or left_page is None or right_page is None:
-        return {"error": "Missing required parameters: pdf_path, left_page, right_page"}
+    results = analyze_page_contrast(str(pdf_file), left_page, right_page, quality)
 
-    try:
-        # Validate PDF exists
-        pdf_file = Path(pdf_path).expanduser()
-        if not pdf_file.exists():
-            raise FileNotFoundError(f"PDF file not found: {pdf_path}")
+    summary_parts = []
+    for page_data in results["pages"]:
+        page_num = page_data["page_number"]
+        regions = page_data["regions"]
 
-        # Analyze contrast
-        results = analyze_page_contrast(str(pdf_file), left_page, right_page, quality)
+        if not regions:
+            summary_parts.append(f"Page {page_num}: No text regions detected.")
+            continue
 
-        # Format summary text
-        summary_parts = []
-        for page_data in results["pages"]:
-            page_num = page_data["page_number"]
-            regions = page_data["regions"]
+        summary_parts.append(f"Page {page_num}: analyzed {len(regions)} text regions.")
 
-            if not regions:
-                summary_parts.append(f"Page {page_num}: No text regions detected.")
-                continue
+        for region in regions[:5]:
+            snippet = " ".join(region["text"].split())
+            if len(snippet) > 80:
+                snippet = snippet[:77] + "..."
+            summary_parts.append(
+                f'  Region {region["region_index"]}: "{snippet}" '
+                f'contrast {region["contrast_ratio"]}:1 '
+                f'({region["text_color"]["hex"]} text vs {region["background_color"]["hex"]})'
+            )
 
-            summary_parts.append(f"Page {page_num}: analyzed {len(regions)} text regions.")
+        if len(regions) > 5:
+            summary_parts.append(f"  ... {len(regions) - 5} more regions on page {page_num}")
 
-            for region in regions[:5]:
-                snippet = " ".join(region["text"].split())
-                if len(snippet) > 80:
-                    snippet = snippet[:77] + "..."
-                summary_parts.append(
-                    f'  Region {region["region_index"]}: "{snippet}" '
-                    f'contrast {region["contrast_ratio"]}:1 '
-                    f'({region["text_color"]["hex"]} text vs {region["background_color"]["hex"]})'
-                )
-
-            if len(regions) > 5:
-                summary_parts.append(f"  … {len(regions) - 5} more regions on page {page_num}")
-
-        summary_text = "\n".join(summary_parts)
-
-        return {
-            "content": [
-                {
-                    "type": "text",
-                    "text": f"Contrast Analysis (Pages {left_page}-{right_page}):\n\n{summary_text}"
-                },
-                {
-                    "type": "text",
-                    "text": f"\nDetailed results:\n{json.dumps(results, indent=2)}"
-                }
-            ]
-        }
-    except Exception as e:
-        return {"error": str(e)}
+    summary_text = "\n".join(summary_parts)
+    detailed = json.dumps(results, indent=2)
+    return f"Contrast Analysis (Pages {left_page}-{right_page}):\n\n{summary_text}\n\nDetailed results:\n{detailed}"
 
 
-def handle_get_wcag_report(params: dict) -> dict:
-    """Handle get_wcag_report tool call - returns JSON report of all non-compliant WCAG regions grouped by page"""
-    pdf_path = params.get("pdf_path")
-    start_page = params.get("start_page", 1)
-    quality = params.get("quality", 50)
+@mcp.tool()
+def get_wcag_report(pdf_path: str, start_page: int = 1, quality: int = 50) -> str:
+    """Get a JSON report of all non-compliant WCAG contrast regions in the PDF, grouped by page"""
+    pdf_file = Path(pdf_path).expanduser()
+    if not pdf_file.exists():
+        raise FileNotFoundError(f"PDF file not found: {pdf_path}")
 
-    if not pdf_path:
-        return {"error": "Missing required parameter: pdf_path"}
+    with fitz.open(str(pdf_file)) as doc:
+        total_pages = doc.page_count
 
-    try:
-        # Validate PDF exists
-        pdf_file = Path(pdf_path).expanduser()
-        if not pdf_file.exists():
-            raise FileNotFoundError(f"PDF file not found: {pdf_path}")
-
-        # Get page count
-        with fitz.open(str(pdf_file)) as doc:
-            total_pages = doc.page_count
-
-        # Build report of non-compliant regions grouped by page
-        report = {
-            "pdf_path": str(pdf_file),
-            "total_pages": total_pages,
-            "start_page": start_page,
-            "pages_analyzed": 0,
-            "non_compliant_regions_count": 0,
-            "pages_with_issues": []
-        }
-
-        # Analyze pages in pairs starting from start_page
-        for left_page in range(start_page, total_pages + 1, 2):
-            right_page = min(left_page + 1, total_pages)
-            report["pages_analyzed"] += (right_page - left_page + 1)
-
-            try:
-                results = analyze_page_contrast(str(pdf_file), left_page, right_page, quality)
-
-                for page_data in results["pages"]:
-                    page_num = page_data["page_number"]
-                    non_compliant_regions = []
-
-                    for region in page_data.get("regions", []):
-                        wcag = region.get("wcag_compliance", {})
-
-                        # Check if it fails any WCAG standard
-                        fails_aa_normal = not wcag.get("aa_normal_text", True)
-                        fails_aa_large = not wcag.get("aa_large_text", True)
-                        fails_aaa_normal = not wcag.get("aaa_normal_text", True)
-                        fails_aaa_large = not wcag.get("aaa_large_text", True)
-
-                        if fails_aa_normal or fails_aa_large or fails_aaa_normal or fails_aaa_large:
-                            non_compliant_regions.append({
-                                "region_index": region["region_index"],
-                                "text": region["text"].strip(),
-                                "contrast_ratio": round(region["contrast_ratio"], 2),
-                                "text_color": {
-                                    "hex": region["text_color"]["hex"],
-                                    "rgb": region["text_color"]["rgb"]
-                                },
-                                "background_color": {
-                                    "hex": region["background_color"]["hex"],
-                                    "rgb": region["background_color"]["rgb"]
-                                },
-                                "wcag_failures": {
-                                    "aa_normal_text": fails_aa_normal,
-                                    "aa_large_text": fails_aa_large,
-                                    "aaa_normal_text": fails_aaa_normal,
-                                    "aaa_large_text": fails_aaa_large
-                                },
-                                "bbox_pdf_points": region["bbox_pdf_points"],
-                                "bbox_pixels": region["bbox_pixels"]
-                            })
-
-                    if non_compliant_regions:
-                        report["pages_with_issues"].append({
-                            "page_number": page_num,
-                            "regions_count": len(non_compliant_regions),
-                            "regions": non_compliant_regions
-                        })
-                        report["non_compliant_regions_count"] += len(non_compliant_regions)
-
-            except Exception as e:
-                # Continue with other pages even if one fails
-                continue
-
-        # Sort pages by page number
-        report["pages_with_issues"].sort(key=lambda x: x["page_number"])
-
-        return {
-            "content": [
-                {
-                    "type": "text",
-                    "text": json.dumps(report, indent=2)
-                }
-            ]
-        }
-    except Exception as e:
-        return {"error": str(e)}
-
-
-def handle_initialize(params: dict) -> dict:
-    """Handle MCP initialize request"""
-    return {
-        "protocolVersion": "2024-11-05",
-        "capabilities": {
-            "tools": {}
-        },
-        "serverInfo": {
-            "name": "pdf-spread-viewer",
-            "version": "1.0.0"
-        }
+    report = {
+        "pdf_path": str(pdf_file),
+        "total_pages": total_pages,
+        "start_page": start_page,
+        "pages_analyzed": 0,
+        "non_compliant_regions_count": 0,
+        "pages_with_issues": []
     }
 
+    for lp in range(start_page, total_pages + 1, 2):
+        rp = min(lp + 1, total_pages)
+        report["pages_analyzed"] += (rp - lp + 1)
 
-def handle_list_tools(params: dict) -> dict:
-    """Handle MCP tools/list request"""
-    return {
-        "tools": [
-            {
-                "name": "view_spread",
-                "description": "View two consecutive PDF pages as a single side-by-side image with black borders",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "pdf_path": {
-                            "type": "string",
-                            "description": "Path to the PDF file (can use ~ for home directory)"
-                        },
-                        "left_page": {
-                            "type": "integer",
-                            "description": "Left page number (1-based index)"
-                        },
-                        "right_page": {
-                            "type": "integer",
-                            "description": "Right page number (1-based index)"
-                        },
-                        "border_width": {
-                            "type": "integer",
-                            "description": "Width of black border in pixels (default: 2)",
-                            "default": 2
-                        },
-                        "quality": {
-                            "type": "integer",
-                            "description": "Image quality/size (50 = half size, 100 = full size, default: 50)",
-                            "default": 50
-                        }
-                    },
-                    "required": ["pdf_path", "left_page", "right_page"]
-                }
-            },
-            {
-                "name": "save_spread",
-                "description": "Save two consecutive PDF pages as a single side-by-side image with black borders to a file",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "pdf_path": {
-                            "type": "string",
-                            "description": "Path to the PDF file (can use ~ for home directory)"
-                        },
-                        "left_page": {
-                            "type": "integer",
-                            "description": "Left page number (1-based index)"
-                        },
-                        "right_page": {
-                            "type": "integer",
-                            "description": "Right page number (1-based index)"
-                        },
-                        "output_path": {
-                            "type": "string",
-                            "description": "Path where to save the output PNG file"
-                        },
-                        "border_width": {
-                            "type": "integer",
-                            "description": "Width of black border in pixels (default: 2)",
-                            "default": 2
-                        },
-                        "quality": {
-                            "type": "integer",
-                            "description": "Image quality/size (50 = half size, 100 = full size, default: 50)",
-                            "default": 50
-                        }
-                    },
-                    "required": ["pdf_path", "left_page", "right_page", "output_path"]
-                }
-            },
-            {
-                "name": "analyze_contrast",
-                "description": "Analyze overall page contrast using dominant color extraction and WCAG standards",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "pdf_path": {
-                            "type": "string",
-                            "description": "Path to the PDF file (can use ~ for home directory)"
-                        },
-                        "left_page": {
-                            "type": "integer",
-                            "description": "First page number to analyze (1-based index)"
-                        },
-                        "right_page": {
-                            "type": "integer",
-                            "description": "Last page number to analyze (1-based index)"
-                        },
-                        "quality": {
-                            "type": "integer",
-                            "description": "Image quality for analysis (50 = half size, 100 = full size, default: 50)",
-                            "default": 50
-                        }
-                    },
-                    "required": ["pdf_path", "left_page", "right_page"]
-                }
-            },
-            {
-                "name": "get_wcag_report",
-                "description": "Get a JSON report of all non-compliant WCAG contrast regions in the PDF, grouped by page",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "pdf_path": {
-                            "type": "string",
-                            "description": "Path to the PDF file (can use ~ for home directory)"
-                        },
-                        "start_page": {
-                            "type": "integer",
-                            "description": "Page number to start analysis from (1-based index, default: 1)",
-                            "default": 1
-                        },
-                        "quality": {
-                            "type": "integer",
-                            "description": "Image quality for analysis (50 = half size, 100 = full size, default: 50)",
-                            "default": 50
-                        }
-                    },
-                    "required": ["pdf_path"]
-                }
-            }
-        ]
-    }
-
-
-def handle_call_tool(params: dict) -> dict:
-    """Handle MCP tools/call request"""
-    tool_name = params.get("name")
-    tool_params = params.get("arguments", {})
-
-    if tool_name == "view_spread":
-        return handle_view_spread(tool_params)
-    elif tool_name == "save_spread":
-        return handle_save_spread(tool_params)
-    elif tool_name == "analyze_contrast":
-        return handle_analyze_contrast(tool_params)
-    elif tool_name == "get_wcag_report":
-        return handle_get_wcag_report(tool_params)
-    # Keep backward compatibility with old name
-    elif tool_name == "get_spread":
-        return handle_view_spread(tool_params)
-    else:
-        return {"error": f"Unknown tool: {tool_name}"}
-
-
-def main():
-    """Main MCP server loop using stdio transport"""
-    for line in sys.stdin:
         try:
-            request = json.loads(line)
-            method = request.get("method")
-            params = request.get("params", {})
-            request_id = request.get("id")
-            
-            # Handle different MCP methods
-            if method == "initialize":
-                result = handle_initialize(params)
-            elif method == "tools/list":
-                result = handle_list_tools(params)
-            elif method == "tools/call":
-                result = handle_call_tool(params)
-            else:
-                result = {"error": f"Unknown method: {method}"}
-            
-            # Send response
-            if request_id is not None:
-                response = {
-                    "jsonrpc": "2.0",
-                    "id": request_id,
-                    "result": result
-                }
-                print(json.dumps(response), flush=True)
-            else:
-                # For notifications (no id), don't send a response
-                pass
-            
-        except json.JSONDecodeError:
-            error_response = {
-                "jsonrpc": "2.0",
-                "id": request_id if request_id is not None else 0,
-                "error": {"code": -32700, "message": "Parse error"}
-            }
-            print(json.dumps(error_response), flush=True)
-        except Exception as e:
-            error_response = {
-                "jsonrpc": "2.0",
-                "id": request_id if request_id is not None else 0,
-                "error": {"code": -32603, "message": str(e)}
-            }
-            print(json.dumps(error_response), flush=True)
+            results = analyze_page_contrast(str(pdf_file), lp, rp, quality)
+
+            for page_data in results["pages"]:
+                page_num = page_data["page_number"]
+                non_compliant_regions = []
+
+                for region in page_data.get("regions", []):
+                    wcag = region.get("wcag_compliance", {})
+
+                    fails_aa_normal = not wcag.get("aa_normal_text", True)
+                    fails_aa_large = not wcag.get("aa_large_text", True)
+                    fails_aaa_normal = not wcag.get("aaa_normal_text", True)
+                    fails_aaa_large = not wcag.get("aaa_large_text", True)
+
+                    if fails_aa_normal or fails_aa_large or fails_aaa_normal or fails_aaa_large:
+                        non_compliant_regions.append({
+                            "region_index": region["region_index"],
+                            "text": region["text"].strip(),
+                            "contrast_ratio": round(region["contrast_ratio"], 2),
+                            "text_color": region["text_color"],
+                            "background_color": region["background_color"],
+                            "wcag_failures": {
+                                "aa_normal_text": fails_aa_normal,
+                                "aa_large_text": fails_aa_large,
+                                "aaa_normal_text": fails_aaa_normal,
+                                "aaa_large_text": fails_aaa_large
+                            },
+                            "bbox_pdf_points": region["bbox_pdf_points"],
+                            "bbox_pixels": region["bbox_pixels"]
+                        })
+
+                if non_compliant_regions:
+                    report["pages_with_issues"].append({
+                        "page_number": page_num,
+                        "regions_count": len(non_compliant_regions),
+                        "regions": non_compliant_regions
+                    })
+                    report["non_compliant_regions_count"] += len(non_compliant_regions)
+
+        except Exception:
+            continue
+
+    report["pages_with_issues"].sort(key=lambda x: x["page_number"])
+    return json.dumps(report, indent=2)
 
 
 if __name__ == "__main__":
-    main()
+    mcp.run()

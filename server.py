@@ -264,23 +264,26 @@ def _process_spread_params(params: dict):
     return image_data, left_page, right_page
 
 
-@mcp.tool()
-def view_spread(pdf_path: str, left_page: int, right_page: int, border_width: int = 2, quality: int = 50) -> list:
-    """View two consecutive PDF pages as a single side-by-side image with black borders"""
-    image_data, left_page, right_page = _process_spread_params({
-        "pdf_path": pdf_path, "left_page": left_page, "right_page": right_page,
-        "border_width": border_width, "quality": quality
-    })
-    image_base64 = base64.b64encode(image_data).decode('utf-8')
-    return [
-        ImageContent(type="image", data=image_base64, mimeType="image/png"),
-        TextContent(type="text", text=f"Double-page spread: pages {left_page}-{right_page}")
-    ]
+# view_spread disabled — use save_spread instead (returns inline base64 which is wasteful)
+# @mcp.tool()
+# def view_spread(pdf_path: str, left_page: int, right_page: int, border_width: int = 2, quality: int = 50) -> list:
+#     """View two consecutive PDF pages as a single side-by-side image with black borders"""
+#     image_data, left_page, right_page = _process_spread_params({
+#         "pdf_path": pdf_path, "left_page": left_page, "right_page": right_page,
+#         "border_width": border_width, "quality": quality
+#     })
+#     image_base64 = base64.b64encode(image_data).decode('utf-8')
+#     return [
+#         ImageContent(type="image", data=image_base64, mimeType="image/png"),
+#         TextContent(type="text", text=f"Double-page spread: pages {left_page}-{right_page}")
+#     ]
 
 
 @mcp.tool()
 def save_spread(pdf_path: str, left_page: int, right_page: int, output_path: str, border_width: int = 2, quality: int = 50) -> str:
-    """Save two consecutive PDF pages as a single side-by-side image with black borders to a file"""
+    """Save two consecutive PDF pages as a single side-by-side image with black borders to a file. output_path MUST be an absolute path."""
+    if not Path(output_path).is_absolute():
+        raise ValueError(f"output_path must be an absolute path, got relative: '{output_path}'. Use a full path like '/home/user/spreads/spread.png'")
     image_data, left_page, right_page = _process_spread_params({
         "pdf_path": pdf_path, "left_page": left_page, "right_page": right_page,
         "border_width": border_width, "quality": quality

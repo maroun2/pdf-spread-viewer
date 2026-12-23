@@ -2,7 +2,7 @@
 # /// script
 # requires-python = ">=3.10"
 # dependencies = [
-#   "mcp[cli]==1.7.1",
+#   "mcp>=1.10,<2",
 #   "pdf2image",
 #   "Pillow",
 #   "PyMuPDF",
@@ -14,36 +14,45 @@ PDF Spread Viewer MCP Server
 Converts PDF double-page spreads into single images with borders
 """
 
-import sys
 import json
-import base64
 import logging
 import logging.handlers
 import math
+import os
+import sys
 from io import BytesIO
 from pathlib import Path
 
-from mcp.server.fastmcp import FastMCP
-from mcp.types import TextContent, ImageContent
-from pdf2image import convert_from_path
-from PIL import Image
-import fitz
+import pymupdf
 from kontrasto import wcag_2
 from kontrasto.contrast import get_dominant_color
 from kontrasto.convert import to_hex
+from mcp.server.fastmcp import FastMCP
+from pdf2image import convert_from_path
+from PIL import Image
 
-# Logging: file + stderr, never stdout
-LOG_DIR = Path("/tmp/agor-mcp-logs")
-LOG_DIR.mkdir(parents=True, exist_ok=True)
-LOG_FILE = LOG_DIR / "pdf-spread-viewer.log"
 
-file_handler = logging.handlers.RotatingFileHandler(LOG_FILE, maxBytes=2 * 1024 * 1024, backupCount=3)
-file_handler.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s - %(name)s - %(message)s"))
+def _log_handlers() -> list:
+    """stderr always, plus a rotating file when the log directory is writable. Never stdout."""
+    stderr_handler = logging.StreamHandler(sys.stderr)
+    stderr_handler.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s - %(message)s"))
+    handlers: list = [stderr_handler]
+    default_dir = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "pdf-spread-viewer"
+    log_dir = Path(os.environ.get("PDF_SPREAD_VIEWER_LOG_DIR") or default_dir)
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        file_handler = logging.handlers.RotatingFileHandler(
+            log_dir / "pdf-spread-viewer.log", maxBytes=2 * 1024 * 1024, backupCount=3
+        )
+    except OSError as e:
+        print(f"pdf-spread-viewer: no log file: {e}", file=sys.stderr)
+    else:
+        file_handler.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s - %(name)s - %(message)s"))
+        handlers.append(file_handler)
+    return handlers
 
-stderr_handler = logging.StreamHandler(sys.stderr)
-stderr_handler.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s - %(message)s"))
 
-logging.basicConfig(level=logging.INFO, handlers=[file_handler, stderr_handler])
+logging.basicConfig(level=logging.INFO, handlers=_log_handlers())
 logger = logging.getLogger(__name__)
 logger.info("PDF Spread Viewer MCP server starting")
 
@@ -97,14 +106,14 @@ def analyze_page_contrast(pdf_path: str, left_page: int, right_page: int, qualit
 
     results = {"pages": []}
 
-    with fitz.open(pdf_path) as document:
+    with pymupdf.open(pdf_path) as document:
         num_pages = document.page_count
         if left_page < 1 or right_page > num_pages:
             raise IndexError(f"Page range {left_page}-{right_page} is outside document (1-{num_pages})")
 
         for page_number in range(left_page, right_page + 1):
             page = document[page_number - 1]
-            pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+            pixmap = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
             page_image = Image.open(BytesIO(pixmap.tobytes("png"))).convert("RGB")
             page_dict = page.get_text("dict")
 
@@ -209,6 +218,11 @@ def analyze_page_contrast(pdf_path: str, left_page: int, right_page: int, qualit
 
 def create_spread_image(pdf_path: str, left_page: int, right_page: int, border_width: int = 2, quality: int = 50) -> bytes:
     """Convert two PDF pages into a single side-by-side image with a black border."""
+    if left_page < 1 or right_page != left_page + 1:
+        raise ValueError(
+            f"Pages must be consecutive and start at 1 or later, got {left_page} and {right_page}"
+        )
+
     base_dpi = 200
     dpi = max(int(base_dpi * (quality / 100)), 50)
 
@@ -264,31 +278,16 @@ def _process_spread_params(params: dict):
     return image_data, left_page, right_page
 
 
-# view_spread disabled — use save_spread instead (returns inline base64 which is wasteful)
-# @mcp.tool()
-# def view_spread(pdf_path: str, left_page: int, right_page: int, border_width: int = 2, quality: int = 50) -> list:
-#     """View two consecutive PDF pages as a single side-by-side image with black borders"""
-#     image_data, left_page, right_page = _process_spread_params({
-#         "pdf_path": pdf_path, "left_page": left_page, "right_page": right_page,
-#         "border_width": border_width, "quality": quality
-#     })
-#     image_base64 = base64.b64encode(image_data).decode('utf-8')
-#     return [
-#         ImageContent(type="image", data=image_base64, mimeType="image/png"),
-#         TextContent(type="text", text=f"Double-page spread: pages {left_page}-{right_page}")
-#     ]
-
-
 @mcp.tool()
 def save_spread(pdf_path: str, left_page: int, right_page: int, output_path: str, border_width: int = 2, quality: int = 50) -> str:
     """Save two consecutive PDF pages as a single side-by-side image with black borders to a file. output_path MUST be an absolute path."""
-    if not Path(output_path).is_absolute():
+    output_file = Path(output_path).expanduser()
+    if not output_file.is_absolute():
         raise ValueError(f"output_path must be an absolute path, got relative: '{output_path}'. Use a full path like '/home/user/spreads/spread.png'")
     image_data, left_page, right_page = _process_spread_params({
         "pdf_path": pdf_path, "left_page": left_page, "right_page": right_page,
         "border_width": border_width, "quality": quality
     })
-    output_file = Path(output_path).expanduser()
     output_file.parent.mkdir(parents=True, exist_ok=True)
     output_file.write_bytes(image_data)
     return f"Saved spread (pages {left_page}-{right_page}) to: {output_file}"
@@ -339,8 +338,11 @@ def get_wcag_report(pdf_path: str, start_page: int = 1, quality: int = 50) -> st
     if not pdf_file.exists():
         raise FileNotFoundError(f"PDF file not found: {pdf_path}")
 
-    with fitz.open(str(pdf_file)) as doc:
+    with pymupdf.open(str(pdf_file)) as doc:
         total_pages = doc.page_count
+
+    if not 1 <= start_page <= total_pages:
+        raise ValueError(f"start_page must be between 1 and {total_pages}, got {start_page}")
 
     report = {
         "pdf_path": str(pdf_file),
@@ -348,15 +350,17 @@ def get_wcag_report(pdf_path: str, start_page: int = 1, quality: int = 50) -> st
         "start_page": start_page,
         "pages_analyzed": 0,
         "non_compliant_regions_count": 0,
-        "pages_with_issues": []
+        "pages_with_issues": [],
+        # Pages listed here were NOT checked: an empty pages_with_issues says nothing about them.
+        "failed_pages": []
     }
 
     for lp in range(start_page, total_pages + 1, 2):
         rp = min(lp + 1, total_pages)
-        report["pages_analyzed"] += (rp - lp + 1)
 
         try:
             results = analyze_page_contrast(str(pdf_file), lp, rp, quality)
+            report["pages_analyzed"] += (rp - lp + 1)
 
             for page_data in results["pages"]:
                 page_num = page_data["page_number"]
@@ -395,12 +399,19 @@ def get_wcag_report(pdf_path: str, start_page: int = 1, quality: int = 50) -> st
                     })
                     report["non_compliant_regions_count"] += len(non_compliant_regions)
 
-        except Exception:
-            continue
+        except Exception as e:
+            logger.exception("Contrast analysis failed for pages %s-%s", lp, rp)
+            report["failed_pages"].extend(
+                {"page_number": n, "error": f"{type(e).__name__}: {e}"} for n in range(lp, rp + 1)
+            )
 
     report["pages_with_issues"].sort(key=lambda x: x["page_number"])
     return json.dumps(report, indent=2)
 
 
-if __name__ == "__main__":
+def main() -> None:
     mcp.run()
+
+
+if __name__ == "__main__":
+    main()

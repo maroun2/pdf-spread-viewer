@@ -50,7 +50,8 @@ Page numbers start at 1. `quality` scales the render resolution (percent of 200 
 ### `save_spread(pdf_path, left_page, right_page, output_path, border_width=2, quality=50)`
 
 Writes a PNG of two consecutive pages (`right_page` = `left_page` + 1). `output_path` must be
-absolute (`~` is expanded); parent directories are created and an existing file is overwritten.
+absolute (`~` is expanded) and end in `.png`; parent directories are created and an existing
+PNG is overwritten.
 
 ### `analyze_contrast(pdf_path, left_page, right_page, quality=50)`
 

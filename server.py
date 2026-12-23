@@ -223,6 +223,10 @@ def create_spread_image(pdf_path: str, left_page: int, right_page: int, border_w
             f"Pages must be consecutive and start at 1 or later, got {left_page} and {right_page}"
         )
 
+    if quality > 400:
+        # Far above this poppler silently returns a thumbnail-sized page.
+        raise ValueError(f"quality must be at most 400, got {quality}")
+
     base_dpi = 200
     dpi = max(int(base_dpi * (quality / 100)), 50)
 
@@ -280,10 +284,14 @@ def _process_spread_params(params: dict):
 
 @mcp.tool()
 def save_spread(pdf_path: str, left_page: int, right_page: int, output_path: str, border_width: int = 2, quality: int = 50) -> str:
-    """Save two consecutive PDF pages as a single side-by-side image with black borders to a file. output_path MUST be an absolute path."""
+    """Save two consecutive PDF pages as a single side-by-side image with black borders to a file. output_path MUST be an absolute path ending in .png."""
     output_file = Path(output_path).expanduser()
     if not output_file.is_absolute():
         raise ValueError(f"output_path must be an absolute path, got relative: '{output_path}'. Use a full path like '/home/user/spreads/spread.png'")
+    # The output is always PNG. Refusing other names, also behind a symlink, keeps a
+    # wrong argument from destroying the source PDF or a config file.
+    if output_file.suffix.lower() != ".png" or output_file.resolve().suffix.lower() != ".png":
+        raise ValueError(f"output_path must name a .png file, got '{output_path}'")
     image_data, left_page, right_page = _process_spread_params({
         "pdf_path": pdf_path, "left_page": left_page, "right_page": right_page,
         "border_width": border_width, "quality": quality

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import shutil
+from pathlib import Path
 
 import pymupdf
 import pytest
@@ -69,6 +70,21 @@ def test_spread_needs_consecutive_pages(pdf, tmp_path, left, right):
 def test_save_spread_rejects_relative_output(pdf):
     with pytest.raises(ValueError, match="absolute"):
         server.save_spread(pdf, 1, 2, "out.png")
+
+
+def test_save_spread_never_overwrites_a_file_that_is_not_a_png(pdf, tmp_path):
+    before = Path(pdf).read_bytes()
+    link = tmp_path / "innocent.png"
+    link.symlink_to(pdf)
+    for target in (pdf, str(link), str(tmp_path / ".bashrc")):
+        with pytest.raises(ValueError, match=".png"):
+            server.save_spread(pdf, 1, 2, target)
+    assert Path(pdf).read_bytes() == before
+
+
+def test_spread_rejects_quality_that_poppler_cannot_render(pdf, tmp_path):
+    with pytest.raises(ValueError, match="quality"):
+        server.save_spread(pdf, 1, 2, str(tmp_path / "out.png"), quality=100000)
 
 
 @needs_poppler

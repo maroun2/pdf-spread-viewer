@@ -4,133 +4,80 @@ A simple MCP (Model Context Protocol) server that converts PDF double-page sprea
 
 ## Features
 
-- Convert two consecutive PDF pages into one side-by-side image
-- Add black borders to simulate book binding/gutter
-- High-quality output (200 DPI)
-- Simple stdio-based MCP server (no web server needed)
-- Returns images directly in MCP responses
+- Save two consecutive PDF pages as one side-by-side image with a black gutter and border
+- Check text/background contrast of a page range against WCAG thresholds
+- Report every text region in a whole book that misses a WCAG level, and the pages that could not be checked
+- stdio MCP server, no web server
 
 ## Installation
 
-### Prerequisites
-
-Make sure you have Python 3.7+ and `poppler` installed:
+Needs Python 3.10+ and Poppler (used to render spreads):
 
 ```bash
-# macOS
-brew install poppler
-
-# Ubuntu/Debian
-sudo apt-get install poppler-utils
-
-# Windows
-# Download from: https://github.com/oschwartz10612/poppler-windows/releases
+brew install poppler                  # macOS
+sudo apt-get install poppler-utils    # Debian/Ubuntu
+# Windows: https://github.com/oschwartz10612/poppler-windows/releases
 ```
 
-### Install Python Dependencies
+`server.py` declares its Python dependencies inline, so [uv](https://docs.astral.sh/uv/) needs no install step:
 
 ```bash
-cd ~/projects/pdf-spread-viewer
-pip install -r requirements.txt
+git clone https://github.com/maroun2/pdf-spread-viewer.git
+uv run pdf-spread-viewer/server.py
 ```
 
-Or manually:
-```bash
-pip install pdf2image Pillow
-```
+Without uv, `pip install ./pdf-spread-viewer` installs a `pdf-spread-viewer` command.
 
-## Usage
-
-### As MCP Server in Cursor
-
-Add to your Cursor MCP configuration:
+## MCP client configuration
 
 ```json
 {
   "mcpServers": {
     "pdf-spread-viewer": {
-      "command": "python3",
-      "args": ["/Users/rmi/projects/pdf-spread-viewer/server.py"]
+      "command": "uv",
+      "args": ["run", "/absolute/path/to/pdf-spread-viewer/server.py"]
     }
   }
 }
 ```
 
-Then restart Cursor and use the `get_spread` tool:
+Then ask, for example: *Save pages 14-15 of /path/book.pdf as a spread and check its contrast.*
 
-```
-Show me pages 14-15 of embers_final.pdf as a double-page spread
-```
+## Tools
 
-### Standalone Script
+Page numbers start at 1. `quality` scales the render resolution (percent of 200 DPI, default 50).
 
-You can also use it as a standalone script:
+### `save_spread(pdf_path, left_page, right_page, output_path, border_width=2, quality=50)`
+
+Writes a PNG of two consecutive pages (`right_page` = `left_page` + 1). `output_path` must be
+absolute (`~` is expanded) and end in `.png`; parent directories are created and an existing
+PNG is overwritten.
+
+### `analyze_contrast(pdf_path, left_page, right_page, quality=50)`
+
+Text summary and JSON with the contrast ratio of each text span against the dominant colour behind it.
+
+### `get_wcag_report(pdf_path, start_page=1, quality=50)`
+
+JSON of every region below a WCAG AA or AAA threshold from `start_page` to the end. Read
+`failed_pages` first: pages listed there were not checked. Text that is part of an image
+is not analyzed.
+
+## Logs
+
+stderr, and `~/.cache/pdf-spread-viewer/pdf-spread-viewer.log`
+(override the directory with `PDF_SPREAD_VIEWER_LOG_DIR`).
+
+## Development
 
 ```bash
-python3 server.py
+uv venv && uv pip install -e '.[dev]'
+.venv/bin/pytest
+.venv/bin/ruff check .
 ```
 
-Then send JSON-RPC requests via stdin:
-
-```json
-{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
-{"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
-{"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "get_spread", "arguments": {"pdf_path": "~/projects/books/dragon-fly/embers_final.pdf", "left_page": 14, "right_page": 15}}}
-```
-
-## Tool Parameters
-
-### `get_spread`
-
-Converts two PDF pages into a single side-by-side image.
-
-**Parameters:**
-- `pdf_path` (string, required): Path to PDF file (supports `~` for home directory)
-- `left_page` (integer, required): Left page number (1-based)
-- `right_page` (integer, required): Right page number (1-based)
-- `border_width` (integer, optional): Border width in pixels (default: 2)
-
-**Returns:**
-- PNG image showing both pages side-by-side with black borders
-
-## Example Output
-
-The tool creates images that look like this:
-```
-┌──────────────────────────────────────────────┐
-│  ┌──────────┐ │ ┌──────────┐                │
-│  │ Page 14  │ │ │ Page 15  │                │
-│  │  (text)  │ │ │  (image) │                │
-│  └──────────┘ │ └──────────┘                │
-└──────────────────────────────────────────────┘
-     Left page      Right page
-```
-
-The black border in the center simulates the book's gutter/binding.
+The spread rendering test is skipped when Poppler is missing.
 
 ## License
 
-MIT License - feel free to use and modify!
-
-## Contributing
-
-This is an open-source project. PRs welcome!
-
-Repository: https://github.com/yourusername/pdf-spread-viewer (update with actual URL)
-
-## Troubleshooting
-
-**Error: "pdf2image not found"**
-```bash
-pip install pdf2image Pillow
-```
-
-**Error: "poppler not found"**
-```bash
-brew install poppler  # macOS
-```
-
-**Error: "PDF file not found"**
-- Use absolute paths or `~` for home directory
-- Check file exists with `ls -la path/to/file.pdf`
-
+[MIT](LICENSE)

@@ -1,4 +1,5 @@
-pdf2image>=1.16.0
+mcp>=1.10,<2
+pdf2image>=1.16
 Pillow>=10.0.0
+PyMuPDF>=1.24
 kontrasto>=0.1.0
-PyMuPDF>=1.23.0
